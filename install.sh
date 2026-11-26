@@ -6,6 +6,9 @@ set -e
 # support-x25519mlkem768 就能连；换成 26.9.8+ 则新旧客户端都要对应升级。
 XRAY_VERSION="v26.3.27"
 
+# sing-box 不固定版本：TUIC V5 和 Hysteria2 共用这一个二进制，
+# 每次安装 / 更新都去拉 GitHub 上最新的正式版（Reality 不走 sing-box，仍由 Xray 管）
+
 # 快捷命令名：下次直接输入这个就能进菜单，想换名字只改这一行
 SHORTCUT_NAME="xx"
 SCRIPT_URL="https://raw.githubusercontent.com/xu348025782/xray-reality-install/main/install.sh"
@@ -374,7 +377,7 @@ reality_menu() {
         fi
         echo
         echo "========================================"
-        echo "      Reality 相关"
+        echo "      Reality + TLS（Xray）"
         echo "========================================"
         echo "1. 安装 / 更新 Reality"
         echo "2. 卸载 Xray"
@@ -386,6 +389,507 @@ reality_menu() {
             1) install_reality || true ;;
             2) uninstall_xray || true ;;
             3) view_node || true ;;
+            0) return 0 ;;
+            *) echo "无效选择，请重新输入" ;;
+        esac
+    done
+}
+
+# ---------- 9b. sing-box：TUIC V5 + Hysteria2（与 Xray 分开） ----------
+# Xray 只管 Reality；TUIC V5 和 Hysteria2 走 sing-box（Xray 不支持 TUIC），
+# 两个协议共用一个 sing-box 二进制、一个服务、一份配置，各自一个 inbound、
+# 各自一个 UDP 端口；停掉 sing-box 不影响 Xray 的 Reality。
+# 兼容：Debian/Ubuntu、CentOS/Rocky/Alma/Fedora、Alpine；x86_64/arm64；
+# musl（Alpine）下 musl 包，其他系统下普通包；systemd/OpenRC 两套服务。
+SINGBOX_DIR="/usr/local/etc/sing-box"
+SINGBOX_CONFIG="${SINGBOX_DIR}/config.json"
+SINGBOX_BIN="/usr/local/bin/sing-box"
+
+# sing-box release 的 tarball 名：sing-box-1.14.4-linux-amd64[.tar.gz / -musl.tar.gz]
+singbox_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) echo "amd64" ;;
+        aarch64|arm64) echo "arm64" ;;
+        armv7l|armv7) echo "armv7" ;;
+        i386|i686) echo "386" ;;
+        *) echo "" ;;
+    esac
+}
+
+singbox_is_musl() {
+    ls /lib/ld-musl-* >/dev/null 2>&1 || ldd --version 2>&1 | grep -qi musl
+}
+
+singbox_server_ip() {
+    local ip
+    ip=$(curl -s4 --max-time 10 ip.sb 2>/dev/null || curl -s4 --max-time 10 ifconfig.me 2>/dev/null)
+    if [ -z "$ip" ]; then
+        # hostname -I 可能先给 v6，优先挑一个 v4；实在没有 v4 再用 v6
+        ip=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -v ':' | head -n1)
+        [ -z "$ip" ] && ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+    fi
+    echo "$ip"
+}
+
+# 链接里的服务器地址：v6 要加方括号，不然客户端解析不了端口
+singbox_link_host() {
+    case "$1" in
+        *:* ) echo "[${1}]" ;;
+        * ) echo "$1" ;;
+    esac
+}
+
+# 端口：回车随机 10000-65535（和 Reality、nftables 同一个做法），或自己输入；
+# 输入完看一眼有没有被占（有 ss 才查），被占了提示换一个
+singbox_port_prompt() {
+    PORT=""
+    while true; do
+        read -p "请输入 UDP 端口 [回车随机 10000-65535，或自己输入]: " PORT || return 1
+        if [ -z "$PORT" ]; then
+            PORT=$(gen_port)
+        fi
+        case "$PORT" in
+            ''|*[!0-9]*)
+                echo "端口必须是数字，请重新输入"
+                PORT=""
+                continue
+                ;;
+        esac
+        if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+            echo "端口范围是 1-65535，请重新输入"
+            PORT=""
+            continue
+        fi
+        if command -v ss >/dev/null 2>&1 && ss -uln 2>/dev/null | grep -qE "[:.]${PORT}[[:space:]]"; then
+            echo "端口 ${PORT} 已被占用，请换一个"
+            PORT=""
+            continue
+        fi
+        return 0
+    done
+}
+
+# 查 sing-box 最新的正式版：跟 /releases/latest 的跳转走，
+# 跳到的 tag（比如 v1.14.4）就是最新正式版；预发布（beta/alpha）不会出现在这里
+singbox_latest_version() {
+    local url tag
+    url=$(curl -fsSL -o /dev/null -w "%{url_effective}" --max-time 15 "https://github.com/SagerNet/sing-box/releases/latest" 2>/dev/null)
+    tag="${url##*/}"
+    case "$tag" in
+        v*) echo "${tag#v}" ;;
+        *) echo "" ;;
+    esac
+}
+
+# 装 sing-box 二进制：每次都先问最新正式版，已装的就是最新版就跳过，
+# 不是就下载最新版（装 TUIC/HY2 时顺带把 sing-box 升到最新）；
+# Alpine 用 musl 包，musl 包拿不到（比如小众架构）就回落到普通包
+singbox_install() {
+    local latest cur_ver
+    latest=$(singbox_latest_version)
+    if [ -z "$latest" ]; then
+        echo "获取 sing-box 最新版本失败，请检查网络"
+        return 1
+    fi
+    if command -v sing-box >/dev/null 2>&1; then
+        cur_ver=$(sing-box version 2>/dev/null | head -n1 | awk '{print $3}')
+        if [ "$cur_ver" = "$latest" ]; then
+            echo "sing-box ${latest} 已是最新版"
+            return 0
+        fi
+        echo "sing-box 将从 ${cur_ver} 更新到 ${latest}"
+    fi
+    command -v curl >/dev/null 2>&1 || install_one_tool curl || true
+    command -v tar >/dev/null 2>&1 || install_one_tool tar || true
+    local arch musl_suffix url tmpdir
+    arch=$(singbox_arch)
+    if [ -z "$arch" ]; then
+        echo "不支持的架构：$(uname -m)，sing-box 没有对应的包"
+        return 1
+    fi
+    musl_suffix=""
+    singbox_is_musl && musl_suffix="-musl"
+    tmpdir=$(mktemp -d)
+    url="https://github.com/SagerNet/sing-box/releases/download/v${latest}/sing-box-${latest}-linux-${arch}${musl_suffix}.tar.gz"
+    echo "下载 sing-box ${latest} (${arch}${musl_suffix})..."
+    if ! curl -fL -o "${tmpdir}/sing-box.tar.gz" "$url" 2>/dev/null; then
+        if [ -n "$musl_suffix" ]; then
+            echo "musl 包下载失败，改试普通包..."
+            url="https://github.com/SagerNet/sing-box/releases/download/v${latest}/sing-box-${latest}-linux-${arch}.tar.gz"
+            if ! curl -fL -o "${tmpdir}/sing-box.tar.gz" "$url" 2>/dev/null; then
+                echo "sing-box 下载失败，请检查网络"
+                rm -rf "$tmpdir"
+                return 1
+            fi
+        else
+            echo "sing-box 下载失败，请检查网络"
+            rm -rf "$tmpdir"
+            return 1
+        fi
+    fi
+    tar -xzf "${tmpdir}/sing-box.tar.gz" -C "$tmpdir" || { echo "解压失败"; rm -rf "$tmpdir"; return 1; }
+    install -m 0755 "${tmpdir}/sing-box-${latest}-linux-${arch}${musl_suffix}/sing-box" "$SINGBOX_BIN" 2>/dev/null || \
+        install -m 0755 "${tmpdir}/sing-box-${latest}-linux-${arch}/sing-box" "$SINGBOX_BIN" || { echo "安装失败"; rm -rf "$tmpdir"; return 1; }
+    rm -rf "$tmpdir"
+    sing-box version 2>/dev/null | head -n1
+}
+
+# 自签证书：TUIC 和 HY2 共用一份，CN/SAN 是 SNI；
+# SNI 换了就重新生成（客户端都用 allow_insecure，换证书不断连）
+singbox_ensure_cert() {
+    local sni="$1" san stored_sni
+    mkdir -p "$SINGBOX_DIR"
+    if [ -f "${SINGBOX_DIR}/cert.pem" ] && [ -f "${SINGBOX_DIR}/key.pem" ] && [ -f "${SINGBOX_DIR}/cert.info" ]; then
+        # shellcheck disable=SC1091
+        source "${SINGBOX_DIR}/cert.info"
+        if [ "$stored_sni" = "$sni" ]; then
+            return 0
+        fi
+        echo "SNI 变了，重新生成证书..."
+    fi
+    case "$sni" in
+        *.*.*.*|*:*) san="IP:${sni}" ;;
+        *) san="DNS:${sni}" ;;
+    esac
+    if ! openssl req -x509 -newkey rsa:2048 -keyout "${SINGBOX_DIR}/key.pem" -out "${SINGBOX_DIR}/cert.pem" -days 3650 -nodes -subj "/CN=${sni}" -addext "subjectAltName=${san}" 2>/dev/null; then
+        openssl req -x509 -newkey rsa:2048 -keyout "${SINGBOX_DIR}/key.pem" -out "${SINGBOX_DIR}/cert.pem" -days 3650 -nodes -subj "/CN=${sni}" || return 1
+    fi
+    chmod 600 "${SINGBOX_DIR}/key.pem" 2>/dev/null || true
+    chmod 644 "${SINGBOX_DIR}/cert.pem" 2>/dev/null || true
+    echo "stored_sni=\"${sni}\"" > "${SINGBOX_DIR}/cert.info"
+}
+
+# 按已装的协议重新拼一份配置：先写临时文件，sing-box check 通过才换上去，
+# 通不过就报错、不断正在跑的服务
+singbox_write_config() {
+    local inbounds="" tuic_json hy2_json listen_addr tmp_cfg
+    mkdir -p "$SINGBOX_DIR"
+    if [ -f /proc/net/if_inet6 ]; then listen_addr="::"; else listen_addr="0.0.0.0"; fi
+    if [ -f "${SINGBOX_DIR}/tuic.info" ]; then
+        # shellcheck disable=SC1091
+        source "${SINGBOX_DIR}/tuic.info"
+        tuic_json="{\"type\":\"tuic\",\"tag\":\"tuic-in\",\"listen\":\"${listen_addr}\",\"listen_port\":${PORT},\"users\":[{\"uuid\":\"${UUID}\",\"password\":\"${PASSWORD}\"}],\"congestion_control\":\"bbr\",\"auth_timeout\":\"3s\",\"zero_rtt_handshake\":false,\"heartbeat\":\"10s\",\"tls\":{\"enabled\":true,\"server_name\":\"${SNI}\",\"alpn\":[\"h3\"],\"certificate_path\":\"${SINGBOX_DIR}/cert.pem\",\"key_path\":\"${SINGBOX_DIR}/key.pem\"}}"
+        inbounds="$tuic_json"
+    fi
+    if [ -f "${SINGBOX_DIR}/hy2.info" ]; then
+        # shellcheck disable=SC1091
+        source "${SINGBOX_DIR}/hy2.info"
+        hy2_json="{\"type\":\"hysteria2\",\"tag\":\"hy2-in\",\"listen\":\"${listen_addr}\",\"listen_port\":${PORT},\"users\":[{\"password\":\"${PASSWORD}\"}],\"ignore_client_bandwidth\":false,\"tls\":{\"enabled\":true,\"server_name\":\"${SNI}\",\"alpn\":[\"h3\"],\"certificate_path\":\"${SINGBOX_DIR}/cert.pem\",\"key_path\":\"${SINGBOX_DIR}/key.pem\"}}"
+        if [ -n "$inbounds" ]; then inbounds="${inbounds},${hy2_json}"; else inbounds="$hy2_json"; fi
+    fi
+    if [ -z "$inbounds" ]; then
+        return 1
+    fi
+    tmp_cfg="${SINGBOX_CONFIG}.tmp"
+    printf '%s' "{\"log\":{\"level\":\"info\"},\"inbounds\":[${inbounds}],\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}],\"route\":{\"final\":\"direct\"}}" > "$tmp_cfg"
+    if ! sing-box check -c "$tmp_cfg" >/dev/null 2>&1; then
+        echo "配置校验失败，本次改动没有生效"
+        sing-box check -c "$tmp_cfg" 2>&1 | head -n 5
+        rm -f "$tmp_cfg"
+        return 1
+    fi
+    mv "$tmp_cfg" "$SINGBOX_CONFIG"
+    return 0
+}
+
+# sing-box 的服务文件（systemd / OpenRC 各一套）
+singbox_svc_write() {
+    if [ "$INIT" = "systemd" ]; then
+        cat > /etc/systemd/system/sing-box.service <<EOF
+[Unit]
+Description=sing-box
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=${SINGBOX_BIN} run -c ${SINGBOX_CONFIG}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload 2>/dev/null || true
+    elif [ "$INIT" = "openrc" ]; then
+        cat > /etc/init.d/sing-box <<EOF
+#!/sbin/openrc-run
+description="sing-box universal proxy platform"
+command="${SINGBOX_BIN}"
+command_args="run -c ${SINGBOX_CONFIG}"
+command_background=true
+pidfile="/run/sing-box.pid"
+
+depend() {
+    need net
+    after firewall
+}
+EOF
+        chmod +x /etc/init.d/sing-box
+    fi
+}
+
+sb_svc_enable() {
+    if [ "$INIT" = "systemd" ]; then systemctl enable sing-box >/dev/null 2>&1 || true
+    elif [ "$INIT" = "openrc" ]; then rc-update add sing-box default >/dev/null 2>&1 || rc-update add sing-box >/dev/null 2>&1 || true; fi
+}
+sb_svc_disable() {
+    if [ "$INIT" = "systemd" ]; then systemctl disable sing-box >/dev/null 2>&1 || true
+    elif [ "$INIT" = "openrc" ]; then rc-update del sing-box >/dev/null 2>&1 || true; fi
+    if [ "$INIT" = "systemd" ]; then rm -f /etc/systemd/system/sing-box.service; systemctl daemon-reload 2>/dev/null || true
+    elif [ "$INIT" = "openrc" ]; then rm -f /etc/init.d/sing-box; fi
+}
+sb_svc_start() {
+    if [ "$INIT" = "systemd" ]; then systemctl start sing-box
+    elif [ "$INIT" = "openrc" ]; then rc-service sing-box start
+    else nohup "$SINGBOX_BIN" run -c "$SINGBOX_CONFIG" >/var/log/sing-box.log 2>&1 & echo "已后台启动（无 systemd/OpenRC，本机无法开机自启）"; fi
+}
+sb_svc_stop() {
+    if [ "$INIT" = "systemd" ]; then systemctl stop sing-box >/dev/null 2>&1 || true
+    elif [ "$INIT" = "openrc" ]; then rc-service sing-box stop >/dev/null 2>&1 || true
+    else pkill -f "sing-box run -c ${SINGBOX_CONFIG}" >/dev/null 2>&1 || true; fi
+}
+sb_svc_restart() {
+    if [ "$INIT" = "systemd" ]; then systemctl restart sing-box
+    elif [ "$INIT" = "openrc" ]; then rc-service sing-box restart
+    else sb_svc_stop; sleep 1; sb_svc_start; fi
+}
+sb_svc_status() {
+    if [ "$INIT" = "systemd" ]; then systemctl is-active sing-box 2>/dev/null || echo "inactive"
+    elif [ "$INIT" = "openrc" ]; then rc-service sing-box status 2>/dev/null || echo "stopped"
+    else pgrep -f "sing-box run -c ${SINGBOX_CONFIG}" >/dev/null 2>&1 && echo "running" || echo "stopped"; fi
+}
+
+# 同步：有协议就写配置、校验、设自启、重启服务；一个协议都没了就彻底卸载
+singbox_sync() {
+    if [ ! -f "${SINGBOX_DIR}/tuic.info" ] && [ ! -f "${SINGBOX_DIR}/hy2.info" ]; then
+        sb_svc_stop
+        sb_svc_disable
+        rm -f "$SINGBOX_BIN"
+        rm -rf "$SINGBOX_DIR"
+        echo "sing-box 已彻底卸载"
+        return 0
+    fi
+    singbox_write_config || return 1
+    singbox_svc_write
+    sb_svc_enable
+    sb_svc_restart
+    return 0
+}
+
+install_tuic() {
+    install_deps
+    singbox_install || return 1
+    local PORT SNI UUID PASSWORD SERVER_IP TUIC_LINK
+    singbox_port_prompt || return 1
+    SERVER_IP=$(singbox_server_ip)
+    # SNI 不用问了：固定用 fonts.gstatic.com（和 Reality 的默认 SNI 一样）
+    # 自签证书 + 客户端跳过验证，SNI 填什么都不影响连通
+    SNI="fonts.gstatic.com"
+    UUID=$(cat /proc/sys/kernel/random/uuid)
+    PASSWORD=$(openssl rand -hex 16)
+    singbox_ensure_cert "$SNI" || return 1
+    TUIC_LINK="tuic://${UUID}:${PASSWORD}@$(singbox_link_host "$SERVER_IP"):${PORT}?congestion_control=bbr&alpn=h3&sni=${SNI}&allow_insecure=1#TUIC-V5"
+    cat > "${SINGBOX_DIR}/tuic.info" <<EOF
+PORT="${PORT}"
+UUID="${UUID}"
+PASSWORD="${PASSWORD}"
+SNI="${SNI}"
+SERVER_IP="${SERVER_IP}"
+TUIC_LINK="${TUIC_LINK}"
+EOF
+    singbox_sync || return 1
+    echo
+    echo "TUIC V5 安装完成"
+    echo "系统: ${OS_ID} / init: ${INIT}"
+    echo "服务状态: $(sb_svc_status)"
+    echo "服务器IP : ${SERVER_IP}"
+    echo "UDP 端口 : ${PORT}"
+    echo "UUID     : ${UUID}"
+    echo "密码     : ${PASSWORD}"
+    echo "SNI      : ${SNI}（自签证书，客户端要开“跳过证书验证”）"
+    echo
+    echo "TUIC 链接:"
+    echo "${TUIC_LINK}"
+    echo
+}
+
+install_hy2() {
+    install_deps
+    singbox_install || return 1
+    local PORT SNI PASSWORD SERVER_IP HY2_LINK
+    singbox_port_prompt || return 1
+    SERVER_IP=$(singbox_server_ip)
+    # SNI 不用问了：固定用 fonts.gstatic.com（和 Reality 的默认 SNI 一样）
+    # 自签证书 + 客户端跳过验证，SNI 填什么都不影响连通
+    SNI="fonts.gstatic.com"
+    PASSWORD=$(openssl rand -hex 16)
+    singbox_ensure_cert "$SNI" || return 1
+    HY2_LINK="hysteria2://${PASSWORD}@$(singbox_link_host "$SERVER_IP"):${PORT}?insecure=1&sni=${SNI}#Hysteria2"
+    cat > "${SINGBOX_DIR}/hy2.info" <<EOF
+PORT="${PORT}"
+PASSWORD="${PASSWORD}"
+SNI="${SNI}"
+SERVER_IP="${SERVER_IP}"
+HY2_LINK="${HY2_LINK}"
+EOF
+    singbox_sync || return 1
+    echo
+    echo "Hysteria2 安装完成"
+    echo "系统: ${OS_ID} / init: ${INIT}"
+    echo "服务状态: $(sb_svc_status)"
+    echo "服务器IP : ${SERVER_IP}"
+    echo "UDP 端口 : ${PORT}"
+    echo "密码     : ${PASSWORD}"
+    echo "SNI      : ${SNI}（自签证书，客户端要开“跳过证书验证”）"
+    echo
+    echo "Hysteria2 链接:"
+    echo "${HY2_LINK}"
+    echo
+}
+
+uninstall_tuic() {
+    if [ ! -f "${SINGBOX_DIR}/tuic.info" ]; then
+        echo "未安装 TUIC V5"
+        echo
+        return 0
+    fi
+    echo "正在卸载 TUIC V5..."
+    rm -f "${SINGBOX_DIR}/tuic.info"
+    singbox_sync || true
+    echo
+}
+
+uninstall_hy2() {
+    if [ ! -f "${SINGBOX_DIR}/hy2.info" ]; then
+        echo "未安装 Hysteria2"
+        echo
+        return 0
+    fi
+    echo "正在卸载 Hysteria2..."
+    rm -f "${SINGBOX_DIR}/hy2.info"
+    singbox_sync || true
+    echo
+}
+
+view_tuic() {
+    if [ ! -f "${SINGBOX_DIR}/tuic.info" ]; then
+        echo "未找到 TUIC V5 节点信息，请先安装。"
+        echo
+        return 0
+    fi
+    # shellcheck disable=SC1091
+    source "${SINGBOX_DIR}/tuic.info"
+    echo
+    echo "========================================"
+    echo "          当前 TUIC V5 节点"
+    echo "========================================"
+    echo "服务器IP : ${SERVER_IP}"
+    echo "UDP 端口 : ${PORT}"
+    echo "UUID     : ${UUID}"
+    echo "密码     : ${PASSWORD}"
+    echo "SNI      : ${SNI}"
+    echo
+    echo "TUIC 链接:"
+    echo "${TUIC_LINK}"
+    echo
+}
+
+view_hy2() {
+    if [ ! -f "${SINGBOX_DIR}/hy2.info" ]; then
+        echo "未找到 Hysteria2 节点信息，请先安装。"
+        echo
+        return 0
+    fi
+    # shellcheck disable=SC1091
+    source "${SINGBOX_DIR}/hy2.info"
+    echo
+    echo "========================================"
+    echo "          当前 Hysteria2 节点"
+    echo "========================================"
+    echo "服务器IP : ${SERVER_IP}"
+    echo "UDP 端口 : ${PORT}"
+    echo "密码     : ${PASSWORD}"
+    echo "SNI      : ${SNI}"
+    echo
+    echo "Hysteria2 链接:"
+    echo "${HY2_LINK}"
+    echo
+}
+
+tuic_menu() {
+    while true; do
+        if command -v sing-box >/dev/null 2>&1; then
+            echo "当前检测到 sing-box 已安装"
+            echo "当前版本: $(sing-box version 2>/dev/null | head -n1 | awk '{print $3}')"
+        else
+            echo "当前未安装 sing-box"
+        fi
+        if [ -f "${SINGBOX_DIR}/tuic.info" ]; then echo "TUIC V5：已安装"; else echo "TUIC V5：未安装"; fi
+        echo
+        echo "========================================"
+        echo "      TUIC V5（sing-box）"
+        echo "========================================"
+        echo "1. 安装 / 更新 TUIC V5"
+        echo "2. 卸载 TUIC V5"
+        echo "3. 查看当前节点"
+        echo "0. 返回上级"
+        echo
+        read -p "请选择 [0-3]: " MENU || return 0
+        case "$MENU" in
+            1) install_tuic || true ;;
+            2) uninstall_tuic || true ;;
+            3) view_tuic || true ;;
+            0) return 0 ;;
+            *) echo "无效选择，请重新输入" ;;
+        esac
+    done
+}
+
+hy2_menu() {
+    while true; do
+        if command -v sing-box >/dev/null 2>&1; then
+            echo "当前检测到 sing-box 已安装"
+            echo "当前版本: $(sing-box version 2>/dev/null | head -n1 | awk '{print $3}')"
+        else
+            echo "当前未安装 sing-box"
+        fi
+        if [ -f "${SINGBOX_DIR}/hy2.info" ]; then echo "Hysteria2：已安装"; else echo "Hysteria2：未安装"; fi
+        echo
+        echo "========================================"
+        echo "      Hysteria2（sing-box）"
+        echo "========================================"
+        echo "1. 安装 / 更新 Hysteria2"
+        echo "2. 卸载 Hysteria2"
+        echo "3. 查看当前节点"
+        echo "0. 返回上级"
+        echo
+        read -p "请选择 [0-3]: " MENU || return 0
+        case "$MENU" in
+            1) install_hy2 || true ;;
+            2) uninstall_hy2 || true ;;
+            3) view_hy2 || true ;;
+            0) return 0 ;;
+            *) echo "无效选择，请重新输入" ;;
+        esac
+    done
+}
+
+protocol_menu() {
+    while true; do
+        echo
+        echo "========================================"
+        echo "      协议搭建"
+        echo "========================================"
+        echo "1. TUIC V5（sing-box）"
+        echo "2. Hysteria2（sing-box）"
+        echo "3. Reality + TLS（Xray）"
+        echo "0. 返回上级"
+        echo
+        read -p "请选择 [0-3]: " MENU || return 0
+        case "$MENU" in
+            1) tuic_menu ;;
+            2) hy2_menu ;;
+            3) reality_menu ;;
             0) return 0 ;;
             *) echo "无效选择，请重新输入" ;;
         esac
@@ -1070,7 +1574,7 @@ while true; do
     echo "========================================"
     echo "1. 本机信息"
     echo "2. 常用软件"
-    echo "3. Reality 相关"
+    echo "3. 协议搭建"
     echo "4. 系统时区调整上海时间"
     echo "5. 创建快捷命令 xx"
     echo "6. nftables 端口转发"
@@ -1082,7 +1586,7 @@ while true; do
     case "$MAIN" in
         1) show_local_info ;;
         2) common_software_menu ;;
-        3) reality_menu ;;
+        3) protocol_menu ;;
         4) set_timezone_shanghai ;;
         5) install_shortcut manual || true ;;
         6) nft_forward_menu ;;
