@@ -1564,7 +1564,248 @@ show_local_info() {
     return 0
 }
 
-# ---------- 13. 一级菜单 ----------
+# ---------- 13. BBR 加速：借鉴 ssh_tool 的 BBR 设置 ----------
+# 只留常用的三档：BBR+FQ / BBR+FQ_PIE / BBR+CAKE 自选 + 升级 BBR3（XanMod 内核），
+# 锐速、魔改 BBR、brutal、LotSpeed 都不要；不拉 tcpx.sh，sysctl 直接写进本脚本。
+# 缺 BBR 或缺队列模块时先试着装（modprobe，缺包就装模块包），
+# 装不上、系统不支持、或者 sysctl 写不进去，才提示失败。
+# 注意：容器（LXC）换不了内核、加载不了模块，sysctl 也可能写不进去，遇到就直说。
+BBR_SYSCTL_FILE="/etc/sysctl.d/99-bbr.conf"
+
+bbr_current_cc() {
+    sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "未知"
+}
+
+bbr_current_qdisc() {
+    sysctl -n net.core.default_qdisc 2>/dev/null || echo "未知"
+}
+
+bbr_available_cc() {
+    sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr
+}
+
+# 队列 -> 内核模块名
+bbr_qdisc_module() {
+    case "$1" in
+        fq) echo "sch_fq" ;;
+        fq_pie) echo "sch_fq_pie" ;;
+        cake) echo "sch_cake" ;;
+        *) echo "" ;;
+    esac
+}
+
+# 队列能不能用：模块已编进内核、已加载、或能加载，都算可用
+bbr_qdisc_available() {
+    local qdisc="$1" mod
+    mod=$(bbr_qdisc_module "$qdisc")
+    [ -n "$mod" ] || return 1
+    if modprobe -q "$mod" 2>/dev/null; then return 0; fi
+    if grep -qs "$mod" "/lib/modules/$(uname -r)/modules.builtin" 2>/dev/null; then return 0; fi
+    return 1
+}
+
+# BBR 能不能用：没有就试着加载 tcp_bbr 模块，还没有就是内核不支持
+bbr_ensure_bbr() {
+    if bbr_available_cc; then
+        return 0
+    fi
+    echo "内核里没有 BBR，尝试加载 tcp_bbr 模块..."
+    modprobe -q tcp_bbr 2>/dev/null || true
+    if bbr_available_cc; then
+        echo "tcp_bbr 模块已加载"
+        return 0
+    fi
+    echo "失败：当前内核不支持 BBR（没有 tcp_bbr 模块）"
+    echo "可以用菜单里的「升级 BBR3」换 XanMod 内核，或者换一个带 BBR 的内核"
+    return 1
+}
+
+# 装队列的内核模块：先 modprobe，加载不了就装系统对应的模块包，再加载一次
+bbr_install_qdisc_module() {
+    local qdisc="$1" mod pkg=""
+    mod=$(bbr_qdisc_module "$qdisc")
+    echo "正在尝试安装 $qdisc 的内核模块（$mod）..."
+    if command -v apt-get >/dev/null 2>&1; then
+        pkg="linux-modules-extra-$(uname -r)"
+        apt-get update -qq >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg" >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y kernel-modules-extra >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y kernel-modules-extra >/dev/null 2>&1 || true
+    elif command -v apk >/dev/null 2>&1; then
+        echo "Alpine 的队列模块随内核自带，没有单独的模块包可装"
+        return 1
+    else
+        echo "找不到 apt/apk/yum/dnf，装不了内核模块"
+        return 1
+    fi
+    modprobe -q "$mod" 2>/dev/null
+}
+
+bbr_show_status() {
+    echo
+    echo "当前拥塞算法：$(bbr_current_cc) / 队列：$(bbr_current_qdisc)"
+    if bbr_available_cc; then
+        echo "内核支持 BBR：是"
+    else
+        echo "内核支持 BBR：否（可用「升级 BBR3」换内核）"
+    fi
+    if [ -f "$BBR_SYSCTL_FILE" ]; then
+        echo "开机配置：$BBR_SYSCTL_FILE（已写好）"
+    else
+        echo "开机配置：无（重启后恢复系统默认）"
+    fi
+    echo
+}
+
+bbr_enable() {
+    local qdisc="$1"
+    echo "正在开启 BBR + $qdisc ..."
+    if ! bbr_ensure_bbr; then
+        return 0
+    fi
+    if ! bbr_qdisc_available "$qdisc"; then
+        echo "内核里没有 $qdisc，尝试安装..."
+        if ! bbr_install_qdisc_module "$qdisc"; then
+            echo "失败：装不上 $qdisc（系统不支持这个队列，或容器里加载不了内核模块）"
+            return 0
+        fi
+        echo "$qdisc 模块已装好"
+    fi
+    sysctl -w "net.core.default_qdisc=$qdisc" >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+    if [ "$(bbr_current_cc)" = "bbr" ] && [ "$(bbr_current_qdisc)" = "$qdisc" ]; then
+        # 持久化：写进自己的 sysctl.d 文件；同时清掉 /etc/sysctl.conf 里冲突的两行，
+        # 否则 sysctl --system 最后读 sysctl.conf，会把开机配置覆盖回去
+        mkdir -p /etc/sysctl.d 2>/dev/null || true
+        {
+            echo "net.core.default_qdisc=$qdisc"
+            echo "net.ipv4.tcp_congestion_control=bbr"
+        } > "$BBR_SYSCTL_FILE" 2>/dev/null || true
+        if [ -f /etc/sysctl.conf ]; then
+            [ ! -f /etc/sysctl.conf.bak ] && cp /etc/sysctl.conf /etc/sysctl.conf.bak 2>/dev/null || true
+            sed -i '/^net.ipv4.tcp_congestion_control[[:space:]]*=/d' /etc/sysctl.conf 2>/dev/null || true
+            sed -i '/^net.core.default_qdisc[[:space:]]*=/d' /etc/sysctl.conf 2>/dev/null || true
+        fi
+        sysctl -p "$BBR_SYSCTL_FILE" >/dev/null 2>&1 || echo "注意：$BBR_SYSCTL_FILE 校验未通过，重启后可能不生效"
+        echo
+        echo "已开启 BBR + $qdisc（立即生效，重启后也生效）"
+        bbr_show_status
+    else
+        echo "失败：配置没生效（当前：$(bbr_current_cc) / $(bbr_current_qdisc)，容器里可能不让改 sysctl）"
+    fi
+    return 0
+}
+
+bbr_disable() {
+    echo "正在关闭 BBR，恢复 cubic ..."
+    sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
+    sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || true
+    rm -f "$BBR_SYSCTL_FILE" 2>/dev/null || true
+    echo
+    echo "已恢复 cubic（当前：$(bbr_current_cc) / $(bbr_current_qdisc)）"
+    return 0
+}
+
+# 升级 BBR3：照 ssh_tool 系统工具 16 的办法，换 XanMod 内核（只支持 Debian/Ubuntu x86_64）
+bbr_upgrade_bbr3() {
+    local arch version choice
+    if [ "$OS_ID" != "debian" ] && [ "$OS_ID" != "ubuntu" ]; then
+        echo "失败：升级 BBR3 只支持 Debian/Ubuntu（当前系统：${OS_ID:-未知}）"
+        return 0
+    fi
+    arch=$(dpkg --print-architecture 2>/dev/null || uname -m)
+    if [ "$arch" != "amd64" ] && [ "$arch" != "x86_64" ]; then
+        echo "失败：升级 BBR3 只支持 x86_64（当前架构：$arch）"
+        return 0
+    fi
+    if dpkg -l 2>/dev/null | grep -q 'linux-xanmod'; then
+        echo "已安装 XanMod 内核，当前已是 BBR3，无需重复安装"
+        bbr_show_status
+        return 0
+    fi
+    echo "升级 BBR3 会换成 XanMod 内核，装完要重启才生效。"
+    echo "1G 及以上内存直接装；512M 的机器请先加 1G 虚拟内存再装。"
+    echo
+    read -p "确定继续吗？[Y/N]: " choice || return 0
+    case "$choice" in
+        [Yy]) ;;
+        *) echo "已取消" ; return 0 ;;
+    esac
+    command -v wget >/dev/null 2>&1 || install_one_tool wget || true
+    if ! command -v gpg >/dev/null 2>&1; then
+        echo "正在安装 gnupg ..."
+        DEBIAN_FRONTEND=noninteractive apt-get install -y gnupg >/dev/null 2>&1 || true
+    fi
+    echo "正在添加 XanMod 软件源..."
+    wget -qO - https://raw.githubusercontent.com/kejilion/sh/main/archive.key | gpg --dearmor -o /usr/share/keyrings/xanmod-archive-keyring.gpg --yes 2>/dev/null || true
+    echo 'deb [signed-by=/usr/share/keyrings/xanmod-archive-keyring.gpg] http://deb.xanmod.org releases main' | tee /etc/apt/sources.list.d/xanmod-release.list >/dev/null 2>&1 || true
+    version=$(wget -q https://raw.githubusercontent.com/kejilion/sh/main/check_x86-64_psabi.sh && chmod +x check_x86-64_psabi.sh && ./check_x86-64_psabi.sh 2>/dev/null | grep -oP 'x86-64-v\K\d+' | head -n1)
+    if [ -z "$version" ]; then
+        echo "失败：没拿到 CPU 的 x86-64 级别，装不了 XanMod 内核"
+        rm -f check_x86-64_psabi.sh* /etc/apt/sources.list.d/xanmod-release.list 2>/dev/null || true
+        return 0
+    fi
+    echo "正在安装 XanMod 内核（x64v$version），需要一点时间..."
+    apt-get update -y >/dev/null 2>&1 || true
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y "linux-xanmod-x64v$version"; then
+        echo "失败：XanMod 内核安装失败"
+        rm -f check_x86-64_psabi.sh* /etc/apt/sources.list.d/xanmod-release.list 2>/dev/null || true
+        return 0
+    fi
+    # BBR3 的 sysctl 是 fq_pie + bbr，写进自己的开机配置文件（不整个覆盖 /etc/sysctl.conf）
+    mkdir -p /etc/sysctl.d 2>/dev/null || true
+    {
+        echo "net.core.default_qdisc=fq_pie"
+        echo "net.ipv4.tcp_congestion_control=bbr"
+    } > "$BBR_SYSCTL_FILE" 2>/dev/null || true
+    if [ -f /etc/sysctl.conf ]; then
+        [ ! -f /etc/sysctl.conf.bak ] && cp /etc/sysctl.conf /etc/sysctl.conf.bak 2>/dev/null || true
+        sed -i '/^net.ipv4.tcp_congestion_control[[:space:]]*=/d' /etc/sysctl.conf 2>/dev/null || true
+        sed -i '/^net.core.default_qdisc[[:space:]]*=/d' /etc/sysctl.conf 2>/dev/null || true
+    fi
+    sysctl -p "$BBR_SYSCTL_FILE" >/dev/null 2>&1 || true
+    rm -f check_x86-64_psabi.sh* /etc/apt/sources.list.d/xanmod-release.list 2>/dev/null || true
+    echo
+    echo "XanMod 内核已安装，BBR3 将在重启后生效"
+    read -p "是否立即重启？[Y/N]: " choice || return 0
+    case "$choice" in
+        [Yy]) reboot ;;
+        *) echo "请稍后手动重启，重启后 BBR3 生效" ;;
+    esac
+}
+
+bbr_menu() {
+    while true; do
+        echo
+        echo "========================================"
+        echo "      BBR 加速"
+        echo "========================================"
+        echo "当前拥塞算法：$(bbr_current_cc) / 队列：$(bbr_current_qdisc)"
+        echo "1. 开启 BBR + FQ"
+        echo "2. 开启 BBR + FQ_PIE"
+        echo "3. 开启 BBR + CAKE"
+        echo "4. 升级 BBR3（换 XanMod 内核，需重启）"
+        echo "5. 关闭 BBR（恢复 cubic）"
+        echo "6. 查看当前状态"
+        echo "0. 返回上级"
+        echo
+        read -p "请选择 [0-6]: " SUB || return 0
+        case "$SUB" in
+            1) bbr_enable fq || true ;;
+            2) bbr_enable fq_pie || true ;;
+            3) bbr_enable cake || true ;;
+            4) bbr_upgrade_bbr3 || true ;;
+            5) bbr_disable || true ;;
+            6) bbr_show_status ;;
+            0) return 0 ;;
+            *) echo "无效选择，请重新输入" ;;
+        esac
+    done
+}
+
+# ---------- 14. 一级菜单 ----------
 # 第一次运行先把当前脚本存到本地、再自动创建快捷命令，
 # 之后直接输入 xx 就能进菜单（跑本地文件，不默认更新）
 save_local_copy || true
@@ -1580,9 +1821,10 @@ while true; do
     echo "6. nftables 端口转发"
     echo "7. 更新脚本"
     echo "8. 切换 V4/V6 优先"
+    echo "9. BBR 加速"
     echo "0. 退出"
     echo "========================================"
-    read -p "请选择 [0-8]: " MAIN || exit 0
+    read -p "请选择 [0-9]: " MAIN || exit 0
     case "$MAIN" in
         1) show_local_info ;;
         2) common_software_menu ;;
@@ -1592,6 +1834,7 @@ while true; do
         6) nft_forward_menu ;;
         7) update_script || true ;;
         8) ip_priority_menu ;;
+        9) bbr_menu ;;
         0) exit 0 ;;
         *) echo "无效选择，请重新输入" ;;
     esac
